@@ -1,0 +1,7 @@
+﻿PROJECT_NAME           = Si702X
+PROJECT_BRIEF          = "Arduino library for the Si7020 and Si7021 sensors"
+INPUT                  = README.md src
+USE_MDFILE_AS_MAINPAGE = README.md
+OUTPUT_DIRECTORY       = docs
+GENERATE_LATEX         = NO
+JAVADOC_AUTOBRIEF      = YES
