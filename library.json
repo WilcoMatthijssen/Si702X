@@ -1,16 +1,19 @@
 {
     "name": "Si702X",
-    "version": "1.0.2",
+    "version": "2.0.0",
     "repository":
     {
         "type": "git",
         "url": "https://github.com/WilcoMatthijssen/Si702X.git"
     },
-    "headers": "Si702X.hpp",
+    "build": {
+        "srcDir": "lib/Si702X",
+        "includeDir": "lib/Si702X"
+    },
     "examples":[{
         "name": "Example",
         "files": ["example.ino"],
-        "base": "src"
+        "base": "examples/example"
     }],
     "authors": {
         "name": "Wilco Matthijssen",

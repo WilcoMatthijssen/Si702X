@@ -23,7 +23,7 @@ jobs:
           python-version: "3.14"
       - run: pip install --upgrade platformio
       - name: Build the example
-        run: pio ci examples/Basic/Basic.ino --lib="." --board=${{ matrix.board }}
+        run: pio ci examples/example/example.ino --lib="." --board=${{ matrix.board }}
 
   publish:
     needs: build
