@@ -1,47 +1,25 @@
 #include <Arduino.h>
-#include "Si702X.hpp"
-
-//Create sensor object.
-Si702X sensor = Si702X();
+#include <Si702X.hpp>
+ 
+Si702X sensor;
+ 
 void setup() {
-
-    //The Si702X does not start the i2c bus on its own.
-    Wire.begin();
-
-    //Start the serial connection for printing the readings
+    Wire.begin(); // the library does not start the I2C bus itself
     Serial.begin(9600);
-
-    //Print the sensors firmware version
-    Serial.print("The sensor has ");
-    Serial.println( sensor.getVersion() );
-   
-    //Print the sensors device ID
-    Serial.print("The device ID is ");
-    Serial.println( sensor.getDeviceID() );
-
-    //Print the sensors serial number
-    Serial.print("The Serial number is ");
-    Serial.print( sensor.getSerial() );
-    Serial.println("\n");
+    Serial.println(sensor.getDeviceID());
 }
-
+ 
 void loop() {
-    //Wait for half a second
+    if (auto reading = sensor.read()) {
+        Serial.print(reading.celsius);
+        Serial.print(" C, ");
+        Serial.print(Si702X::toFahrenheit(reading.celsius));
+        Serial.print(" F, ");
+        Serial.print(reading.humidity);
+        Serial.println(" %RH");
+    } else {
+        Serial.println("Sensor not responding");
+    }
     delay(500);
-
-    //Print the temperature reading in Fahrenheit
-    Serial.print("The temperature is ");
-    Serial.print( sensor.getFahrenheit() );
-    Serial.println(" Fahrenheit.");
-
-    //Print the temperature reading in celcius
-    Serial.print("The temperature is ");
-    Serial.print( sensor.getCelcius() );
-    Serial.println(" Celcius.");
-
-    //Print the relative humidity
-    Serial.print("The relative humidity is ");
-    Serial.print( sensor.getRH() );
-    Serial.println("\n");
-
 }
+ 

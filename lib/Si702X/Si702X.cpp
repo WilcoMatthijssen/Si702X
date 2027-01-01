@@ -1,313 +1,203 @@
 #include "Si702X.hpp"
 
-Si702X::Si702X(TwoWire & i2cbus): i2cbus(i2cbus){
-    
-}
+namespace {
+    constexpr uint8_t resolutionMask = 0x81;
+    constexpr uint8_t lowVoltageBit = 0x40;
+    constexpr uint8_t heaterBit = 0x04;
+    constexpr uint8_t heaterMask = 0x0F;
 
-byte Si702X::reset(){
-    // Send reset command to sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::Reset);
-
-    //byte, which indicates the status of the transmission:
-    // 0:success
-    // 1:data too long to fit in transmit buffer
-    // 2:received NACK on transmit of address
-    // 3:received NACK on transmit of data
-    // 4:other error
-    // https://www.arduino.cc/en/Reference/WireEndTransmission
-    return i2cbus.endTransmission();
-
-    // Result:
-    // User register 1 = 0011_1010
-    // Heater control register =  0000_0000
-}
-
-
-byte Si702X::disableHeater(){
-    // Retrieve user config 
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::ReadUser);
-    byte info = i2cbus.endTransmission();
-    if(info){
-        return info;
+    constexpr uint16_t toWord(const uint8_t high, const uint8_t low) {
+        return static_cast<uint16_t>((static_cast<uint16_t>(high) << 8) | low);
     }
 
-    i2cbus.requestFrom(address, 1);
-
-    // Clear heater enable bit
-    byte writeData = i2cbus.read() & 0b11111011;
-
-    // Write user config with the heater enable bit set
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::WriteUser);
-    i2cbus.write(writeData);
-    
-    //byte, which indicates the status of the transmission:
-    // 0:success
-    // 1:data too long to fit in transmit buffer
-    // 2:received NACK on transmit of address
-    // 3:received NACK on transmit of data
-    // 4:other error
-    // https://www.arduino.cc/en/Reference/WireEndTransmission
-    return i2cbus.endTransmission();
-    
-}
-
-
-byte Si702X::enableHeater(){
-    // Retrieve user config 
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::ReadUser);
-    byte info = i2cbus.endTransmission();
-    if(info){
-        return info;
-    }
-    i2cbus.requestFrom(address, 1);
-    byte readData = i2cbus.read();
-
-    // Return if voltage is too low
-    if( readData & 0b01000000){
-        return 6;
+    constexpr float toCelsius(const uint16_t raw) {
+        return raw * (175.72f / 65536.0f) - 46.85f;
     }
 
-    // Set heater enable bit
-    byte writeData = readData | 0b00000100;
-
-    // Write user config to sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::WriteUser);
-    i2cbus.write(writeData);
-
-    //byte, which indicates the status of the transmission:
-    // 0:success
-    // 1:data too long to fit in transmit buffer
-    // 2:received NACK on transmit of address
-    // 3:received NACK on transmit of data
-    // 4:other error
-    // 6:voltage too low
-    // https://www.arduino.cc/en/Reference/WireEndTransmission
-    return i2cbus.endTransmission();
-}
-
-
-byte Si702X::setHeater(const byte & level){
-    // Exit when given level exceeds heater range and is set to change other bits.
-    // The datasheet recommends not changing bits not related to heater for future compatibility.
-    if(level > 0b11110000){
-        return 5;
+    float toHumidity(const uint16_t raw) {
+        // Slightly outside 0-100 is normal sensor tolerance.
+        return constrain(raw * (125.0f / 65536.0f) - 6.0f, 0.0f, 100.0f);
     }
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::ReadHeatCtrl);
-    byte info = i2cbus.endTransmission();
-    if(info){
-        return info;
+
+    // Checksum from the datasheet: x^8 + x^5 + x^4 + 1 (0x31), starting at 0.
+    uint8_t crc8(const uint8_t *data, const uint8_t size) {
+        uint8_t crc = 0;
+        for (uint8_t i = 0; i < size; ++i) {
+            crc ^= data[i];
+            for (uint8_t bit = 0; bit < 8; ++bit) {
+                const bool topBitSet = crc & 0x80;
+                crc <<= 1;
+                if (topBitSet) {
+                    crc ^= 0x31;
+                }
+            }
+        }
+        return crc;
     }
-    
-    // Keep non-Heater bits and change heater bits to given level.
-    i2cbus.requestFrom(address, 1);
-    byte dataToWrite = i2cbus.read() & 0b11110000;   
-    dataToWrite |= level;
 
-    // Write heater-config to sensor.
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::WriteHeatCtrl);
-    i2cbus.write(dataToWrite);
+} // namespace
 
-    //byte, which indicates the status of the transmission:
-    // 0:success
-    // 1:data too long to fit in transmit buffer
-    // 2:received NACK on transmit of address
-    // 3:received NACK on transmit of data
-    // 4:other error
-    // 5:level too high
-    // https://www.arduino.cc/en/Reference/WireEndTransmission
-    return i2cbus.endTransmission();
-}
-
-byte Si702X::setResolution(const bool & a, const bool & b){
-    // Retrieve config and only change resolution bits with given precision.
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::ReadHeatCtrl);
-    byte info = i2cbus.endTransmission();
-    if(info){
-        return info;
+void Si702X::start(const Command command) const {
+    const uint16_t code = static_cast<uint16_t>(command);
+    bus.beginTransmission(address);
+    // Some commands are two bytes long.
+    if (code > 0xFF) {
+        bus.write(static_cast<uint8_t>(code >> 8));
     }
-    i2cbus.requestFrom(address, 1);
-    byte dataToWrite = i2cbus.read() & 0b01111110;
-    dataToWrite |= a;
-    dataToWrite |= b << 8;
-
-    // Write new config back to sensor.
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::WriteHeatCtrl);
-    i2cbus.write(dataToWrite);
-
-    //byte, which indicates the status of the transmission:
-    // 0:success
-    // 1:data too long to fit in transmit buffer
-    // 2:received NACK on transmit of address
-    // 3:received NACK on transmit of data
-    // 4:other error
-    // https://www.arduino.cc/en/Reference/WireEndTransmission
-    return i2cbus.endTransmission();
+    bus.write(static_cast<uint8_t>(code));
 }
 
-
-float Si702X::getRH() const{
-    // Retrieve humidity data from sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::HumidityHoldMaster); // Havent found reason for hold master and not hold master
-    i2cbus.endTransmission();
-    i2cbus.requestFrom(address, 2);
-
-    // Convert data to RH
-    uint16_t humidity  = (i2cbus.read() << 8) + i2cbus.read();
-    return ((125.0 * humidity) / 65536.0) - 6;
+Si702X::Error Si702X::send(const Command command, const bool stop) const {
+    start(command);
+    return static_cast<Error>(bus.endTransmission(stop));
 }
 
-
-float Si702X::getCelcius() const{
-    // Retrieve temperature data from sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::TemperatureHoldMaster); // Havent found reason for hold master and not hold master
-    i2cbus.endTransmission();
-    i2cbus.requestFrom(address, 2);
-
-    // Convert data to Celcius
-    int16_t temp  = (i2cbus.read() << 8) + i2cbus.read();
-    return ((175.72 * temp) / 65536.0) - 46.85;
+bool Si702X::receive(uint8_t *data, const uint8_t size) const {
+    if (bus.requestFrom(address, size) != size) {
+        return false;
+    }
+    for (uint8_t i = 0; i < size; ++i) {
+        data[i] = bus.read();
+    }
+    return true;
 }
 
-
-float Si702X::getKelvin() const{
-    // An absolute scale of temperature. 
-    // The temperature difference of one Kelvin degree is defined as equal to one Celcius degree.
-
-    // Converts Celcius to Kelvin
-    return getCelcius() + 273.15;
+bool Si702X::query(const Command command, uint8_t *data, const uint8_t size) const {
+    return send(command, false) == Success && receive(data, size);
 }
 
-
-float Si702X::getFahrenheit() const{
-    // Converts Celcius to Fahrenheit
-    return getCelcius() * 9.0 / 5.0 + 32;
+bool Si702X::measure(const Command command, uint16_t &raw) const {
+    uint8_t data[3];
+    if (!query(command, data, 3)) {
+        return false;
+    }
+    raw = toWord(data[0], data[1]);
+    return crc8(data, 2) == data[2];
 }
 
+Si702X::Error Si702X::update(const Command readCommand, const Command writeCommand, const uint8_t mask, const uint8_t value) {
+    const Error error = send(readCommand, false);
+    if (error) {
+        return error;
+    }
 
-float Si702X::getNewton() const{
-    // The Newton scale is a temperature scale that sets a fixed zero point equal to the freezing point water. 
-    // The scale uses both arithmetic progression and geometric progression. 
-    // The scale defines 18 reference points and the corresponding "degrees of heat" and geometric progressions.
+    uint8_t current;
+    if (!receive(&current, 1)) {
+        return BusError;
+    }
 
-    // Converts Celcius to Newton
-    return getCelcius() * 0.33;
+    // Leave the reserved bits as they were, as the datasheet asks.
+    start(writeCommand);
+    bus.write(static_cast<uint8_t>((current & ~mask) | value));
+    return static_cast<Error>(bus.endTransmission());
 }
 
-
-float Si702X::getRankine() const{
-    // An absolute scale of temperature. 
-    // The temperature difference of one Rankine degree is defined as equal to one Fahrenheit degree.
-    // Fahrenheit Equivalent for Kelvin to Celcius.
-
-    // Converts Celcius to Rankine
-    return (getCelcius() + 273.15) * 9.0 / 5.0;
+bool Si702X::isConnected() const {
+    bus.beginTransmission(address);
+    return bus.endTransmission() == 0;
 }
 
-
-float Si702X::getDelisle() const{
-    // The Delisle scale is a scale to measure temperature. It was introduced by French astronomer Joseph-Nicolas Delisle in 1732. 
-    // 0 Delisle is equal to the boiling point of water under normal pressure. 
-    // Josias Weitbrecht recalibrated the theromometer in 1738, so that the melting point of ice was taken into account. Ice melts at 150°De.
-    // The Deslile scale counts downwards, from the boiling point to the melting point. It was widely used in Russia in the 19th century.
-
-    // Converts Celcius to Delisle
-    return (100 - getCelcius()) * 3.0 / 2.0;
+Si702X::Reading Si702X::read() const {
+    uint16_t humidity;
+    uint8_t temperature[2];
+    if (!measure(Command::MeasureHumidity, humidity) ||
+        !query(Command::PreviousTemperature, temperature, 2)) {
+        return {NAN, NAN};
+    }
+    return {toHumidity(humidity), toCelsius(toWord(temperature[0], temperature[1]))};
 }
 
-
-float Si702X::getReaumur() const{
-    //The Réaumur scale is a temperature scale for which the freezing and boiling points of water are defined as 0 and 80 degrees. 
-    // The scale is named for René Antoine Ferchault de Réaumur, who first proposed a similar scale in 1730.
-
-    // Converts Celcius to Reaumur
-    return getCelcius() * 0.8;
+float Si702X::getRH() const {
+    uint16_t raw;
+    if (!measure(Command::MeasureHumidity, raw)) {
+        return NAN;
+    }
+    return toHumidity(raw);
 }
 
-
-
-float Si702X::getRomer() const{
-    // In this scale, the zero was initially set using freezing brine. 
-    // The boiling point of water was defined as 60 degrees. 
-    // The lower fixed point is the freezing point of water at precisely 7.5 degrees. 
-
-    // The inventor of the Fahrenheit scale Daniel Gabriel Fahrenheit learned of Rømer's work increasing 
-    // the number of divisions by a factor of four and establishing what is now known as the Fahrenheit scale.
-
-    // Converts Celcius to Romer
-    return getCelcius() * 21.0 / 40.0 + 7.5;
+float Si702X::getCelsius() const {
+    uint16_t raw;
+    if (!measure(Command::MeasureTemperature, raw)) {
+        return NAN;
+    }
+    return toCelsius(raw);
 }
 
-
-int16_t Si702X::getSerial() const{
-    // Retrieve serial from sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::SerialFirst);
-    i2cbus.write(regAddress::SerialSecond);
-    i2cbus.endTransmission(false);
-    i2cbus.requestFrom(address, 2);
-
-    // Serial is stored in 2 bytes so we add them together
-    return (i2cbus.read() << 8) + i2cbus.read();
+Si702X::Error Si702X::reset() {
+    return send(Command::Reset);
 }
 
+Si702X::Error Si702X::enableHeater() {
+    const Error error = send(Command::ReadUser, false);
+    if (error) {
+        return error;
+    }
 
-String Si702X::getDeviceID()const{
-    // Retrieve device id from sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::DeviceIdFirst);
-    i2cbus.write(regAddress::DeviceIdSecond);
-    i2cbus.endTransmission(false);
-    i2cbus.requestFrom(address, 1);
+    uint8_t user;
+    if (!receive(&user, 1)) {
+        return BusError;
+    }
+    if (user & lowVoltageBit) {
+        return VoltageTooLow;
+    }
+    return update(Command::ReadUser, Command::WriteUser, heaterBit, heaterBit);
+}
 
-    // Find corresponding code and return the device ID
-    switch(i2cbus.read()){
-        case 0x00:
-        case 0xFF:
-            return "Engineering sample";
+Si702X::Error Si702X::disableHeater() {
+    return update(Command::ReadUser, Command::WriteUser, heaterBit, 0);
+}
 
-        case 0x0D:
-            return "Si7013";
+Si702X::Error Si702X::setHeater(const uint8_t level) {
+    if (level > heaterMask) {
+        return HeaterLevelTooHigh;
+    }
+    return update(Command::ReadHeater, Command::WriteHeater, heaterMask, level);
+}
 
-        case 0x14:
-            return "Si7020";
+Si702X::Error Si702X::setResolution(const Resolution resolution) {
+    return update(Command::ReadUser, Command::WriteUser, resolutionMask, static_cast<uint8_t>(resolution));
+}
 
-        case 0x15:
-            return "Si7021";
+uint32_t Si702X::getSerial() const {
+    // Every second byte is a checksum. We skip those.
+    uint8_t data[8];
+    if (!query(Command::ReadSerialA, data, 8)) {
+        return 0;
+    }
+    return (static_cast<uint32_t>(toWord(data[0], data[2])) << 16) | toWord(data[4], data[6]);
+}
 
-        default:
-            return "Unknown";
+String Si702X::getDeviceID() const {
+    uint8_t id;
+    if (!query(Command::ReadSerialB, &id, 1)) {
+        return "Not connected";
+    }
+    switch (id) {
+    case 0x00:
+    case 0xFF:
+        return "Engineering sample";
+    case 0x0D:
+        return "Si7013";
+    case 0x14:
+        return "Si7020";
+    case 0x15:
+        return "Si7021";
+    default:
+        return "Unknown";
     }
 }
 
-
-String Si702X::getVersion() const{
-    // Retrieve firmware version from sensor
-    i2cbus.beginTransmission(address);
-    i2cbus.write(regAddress::FirmwareFirst);
-    i2cbus.write(regAddress::FirmwareSecond);
-    i2cbus.endTransmission(false);
-    i2cbus.requestFrom(address, 1);
-
-    // Find corresponding code and return the firmware version
-    switch(i2cbus.read()){
-        case 0x20:
-            return "Firmware version 2.0";
-
-        case 0xFF:
-            return "Firmware version 1.0";
-
-        default:
-            return "Firmware version unknown";
+String Si702X::getVersion() const {
+    uint8_t version;
+    if (!query(Command::ReadFirmware, &version, 1)) {
+        return "Not connected";
+    }
+    switch (version) {
+    case 0x20:
+        return "Firmware version 2.0";
+    case 0xFF:
+        return "Firmware version 1.0";
+    default:
+        return "Firmware version unknown";
     }
 }
